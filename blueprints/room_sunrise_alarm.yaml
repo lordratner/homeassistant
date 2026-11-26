@@ -1,9 +1,6 @@
 blueprint:
   name: Sunrise Alarm with Music
-  description: "One restartable script per room. Duration is the only call-time field: 1, 5 or 10
-    minutes before the alarm target. Room devices, music and all light/audio levels are configured
-    in the script editor. After the target, volume rises for one minute, then lighting rises for two
-    minutes. Optional device failures do not stop the other timeline."
+  description: A restartable room alarm with Prep, Gentle Wake and Acclimation. The caller starts it 1, 5 or 10 minutes before alarm time.
   domain: script
   author: lordratner
   source_url: https://raw.githubusercontent.com/lordratner/homeassistant/main/blueprints/room_sunrise_alarm.yaml
@@ -114,13 +111,75 @@ blueprint:
               max: 100
               step: 1
               unit_of_measurement: "%"
+    wake_detection:
+      name: Wake detection
+      input:
+        wake_entity:
+          name: Wake sensor (optional)
+          default: ""
+          selector: {entity: {}}
+        wake_comparison:
+          name: Match sensor by
+          default: state
+          selector: {select: {options: [state, above, below]}}
+        wake_value:
+          name: Awake state or numeric threshold
+          default: "on"
+          selector: {text: {}}
+        wake_hold:
+          name: Required continuous match
+          description: Applies to new wake signals, not to the live check at alarm time.
+          default: 0
+          selector: {number: {min: 0, max: 3600, unit_of_measurement: s, mode: box}}
+    early_wake:
+      name: Early Wake
+      input:
+        early_actions:
+          name: Early Wake Actions
+          default: []
+          selector: {action: {}}
+        interrupt_ramp:
+          name: Start Acclimation immediately on early wake
+          default: false
+          selector: {boolean: {}}
+        skip_extras:
+          name: Skip Alarm Extras on early wake
+          default: false
+          selector: {boolean: {}}
+    scheduled:
+      name: Alarm time and later
+      input:
+        alarm_extras:
+          name: Alarm Extras (at alarm time)
+          default: []
+          selector: {action: {}}
+        wake_actions:
+          name: Wake Actions (at or after alarm time)
+          default: []
+          selector: {action: {}}
+        cleanup_minutes:
+          name: Cleanup deadline after alarm time
+          default: 30
+          selector: {number: {min: 1, max: 240, unit_of_measurement: min, mode: box}}
+        cleanup_actions:
+          name: Scheduled cleanup
+          default: []
+          selector: {action: {}}
+        cancel_actions:
+          name: On Cancel (after light off and playback stop)
+          default: []
+          selector: {action: {}}
 mode: restart
 max_exceeded: silent
 fields:
+  cancel:
+    name: Cancel this room’s alarm
+    default: false
+    selector: {boolean: {}}
   duration:
     name: Wake-up lead-in
-    description: Minutes before the alarm target. Total runtime is this value plus 3 minutes.
-    required: true
+    description: Minutes before the alarm target. Not needed for Cancel.
+    required: false
     example: "5"
     selector:
       select:
@@ -132,12 +191,6 @@ fields:
           - label: 10 minutes
             value: "10"
 sequence:
-  - alias: Only 1, 5 or 10 minute lead-ins are accepted
-    if:
-      - "{{ duration | default('') | string not in ['1', '5', '10'] }}"
-    then:
-      - stop: Duration must be 1, 5 or 10 minutes
-        error: true
   - alias: Load room configuration (not call-time fields)
     variables:
       sunrise_light: !input light_entity
@@ -150,6 +203,32 @@ sequence:
       configured_final_kelvin: !input final_kelvin
       configured_intermediate_volume: !input intermediate_volume
       configured_final_volume: !input final_volume
+      sensor_entity: !input wake_entity
+      comparison: !input wake_comparison
+      awake_value: !input wake_value
+      hold_seconds: !input wake_hold
+      interrupt: !input interrupt_ramp
+      suppress_extras: !input skip_extras
+      cleanup_offset: !input cleanup_minutes
+  - if: "{{ cancel | default(false) | bool(false) }}"
+    then:
+      - parallel:
+          - if: "{{ sunrise_light != '' }}"
+            then:
+              - action: light.turn_off
+                target: {entity_id: "{{ sunrise_light }}"}
+                continue_on_error: true
+          - if: "{{ room_speaker != '' }}"
+            then:
+              - action: media_player.media_stop
+                target: {entity_id: "{{ room_speaker }}"}
+                continue_on_error: true
+      - sequence: !input cancel_actions
+      - stop: Room alarm cancelled
+  - if: "{{ duration | default('') | string not in ['1', '5', '10'] }}"
+    then:
+      - stop: Duration must be 1, 5 or 10 minutes
+        error: true
   - if:
       - "{{ not sunrise_light and not room_speaker }}"
     then:
@@ -179,63 +258,96 @@ sequence:
       final_volume: "{{ [[configured_final_volume | float / 100, 0] | max, 1] | min }}"
       rise_started: "{{ run_started + reset_seconds }}"
       alarm_at: "{{ run_started + lead_seconds }}"
-  - alias: Phase 1 - reset light and fade existing audio to zero
+      final_rise_seconds: "{{ 15 if duration | int == 1 else 60 }}"
+      cleanup_at: "{{ alarm_at + cleanup_offset * 60 }}"
+      woke_early: false
+      light_abandoned: false
+  - alias: Independent room timelines
     parallel:
-      - sequence:
-          - alias: Reset light; transition runs on the light
-            if:
-              - '{{ sunrise_light != "" }}'
+      - alias: Early detection and Acclimation handoff
+        sequence:
+          - delay:
+              seconds: "{{ [rise_started - as_timestamp(now()), 0] | max }}"
+          - if: "{{ sensor_entity != '' }}"
             then:
-              - action: light.turn_on
-                target:
-                  entity_id: "{{ sunrise_light }}"
-                data:
-                  brightness_pct: "{{ minimum_brightness }}"
-                  color_temp_kelvin: "{{ minimum_kelvin }}"
-                  transition: "{{ 0 if reset_seconds == 0 else 10 }}"
-                continue_on_error: true
-      - sequence:
-          - alias: Fade from the captured starting volume, never from reported previous steps
-            if:
-              - '{{ room_speaker != "" }}'
-            then:
-              - choose:
-                  - conditions:
-                      - "{{ reset_seconds == 0 }}"
-                    sequence:
-                      - action: media_player.volume_set
-                        target:
-                          entity_id: "{{ room_speaker }}"
-                        data:
-                          volume_level: "{{ (0) | round(6) }}"
-                        continue_on_error: true
-                default:
+              - wait_for_trigger:
+                  - trigger: template
+                    value_template: &awake >-
+                      {% if sensor_entity and has_value(sensor_entity) %}
+                        {% set value = states(sensor_entity) %}
+                        {{ (comparison == 'state' and value == awake_value | string)
+                           or (is_number(value) and is_number(awake_value) and
+                               ((comparison == 'above' and value | float > awake_value | float)
+                                or (comparison == 'below' and value | float < awake_value | float))) }}
+                      {% else %}false{% endif %}
+                    for: {seconds: !input wake_hold}
+                timeout: {seconds: "{{ [alarm_at - as_timestamp(now()), 0] | max }}"}
+              - variables:
+                  woke_early: "{{ wait.completed and as_timestamp(now()) < alarm_at }}"
+          - parallel:
+              - if: "{{ woke_early }}"
+                then:
+                  - sequence: !input early_actions
+                    continue_on_error: true
+              - sequence:
+                  - if: "{{ not (woke_early and interrupt) }}"
+                    then:
+                      - delay: &until_alarm
+                          seconds: "{{ [alarm_at - as_timestamp(now()), 0] | max }}"
+                  - condition: template
+                    value_template: "{{ sunrise_light != '' and not light_abandoned and is_state(sunrise_light, 'on') }}"
+                  - variables:
+                      acclimation_at: "{{ as_timestamp(now()) }}"
+                      start_pct: "{{ state_attr(sunrise_light, 'brightness') | float(intermediate_brightness * 2.55) / 2.55 }}"
+                      start_kelvin: "{{ state_attr(sunrise_light, 'color_temp_kelvin') | int(intermediate_kelvin) }}"
                   - repeat:
-                      count: 6
+                      while: "{{ repeat.index <= 12 and not light_abandoned and as_timestamp(now()) < cleanup_at }}"
                       sequence:
                         - delay:
-                            seconds: "{{ [run_started + repeat.index * 10 - as_timestamp(now()), 0] | max }}"
-                        - action: media_player.volume_set
-                          target:
-                            entity_id: "{{ room_speaker }}"
-                          data:
-                            volume_level: "{{ (speaker_start + (0 - speaker_start) * repeat.index / 6) | round(6) }}"
-                          continue_on_error: true
-  - delay:
-      seconds: "{{ [rise_started - as_timestamp(now()), 0] | max }}"
-  - alias: Phase 2 - music and light rise to intermediate levels
-    parallel:
-      - sequence:
-          - alias: Rise lighting independently of music startup
-            if:
-              - '{{ sunrise_light != "" }}'
-            then:
-              - repeat:
-                  count: "{{ rise_steps }}"
-                  sequence:
-                    - delay:
-                        seconds: "{{ [rise_started + (repeat.index - 1) * rise_step_seconds - as_timestamp(now()), 0] | max
-                          }}"
+                            seconds: "{{ [acclimation_at + (repeat.index - 1) * 10 - as_timestamp(now()), 0] | max }}"
+                        - variables:
+                            light_abandoned: "{{ light_abandoned or not is_state(sunrise_light, 'on') }}"
+                        - if: "{{ not light_abandoned and as_timestamp(now()) < cleanup_at }}"
+                          then:
+                            - action: light.turn_on
+                              target: {entity_id: "{{ sunrise_light }}"}
+                              data:
+                                brightness_pct: "{{ (start_pct + (final_brightness - start_pct) * repeat.index / 12) | round(2) }}"
+                                color_temp_kelvin: "{{ (start_kelvin + (final_kelvin - start_kelvin) * repeat.index / 12) | round | int }}"
+                                transition: 10
+                              continue_on_error: true
+      - alias: Prep and Gentle Wake lighting
+        if: "{{ sunrise_light != '' }}"
+        then:
+          - action: light.turn_on
+            target:
+              entity_id: "{{ sunrise_light }}"
+            data:
+              brightness_pct: "{{ minimum_brightness }}"
+              color_temp_kelvin: "{{ minimum_kelvin }}"
+              transition: "{{ 0 if reset_seconds == 0 else 10 }}"
+            continue_on_error: true
+          - alias: Wait for the initial on report without sending another turn-on command
+            wait_template: "{{ is_state(sunrise_light, 'on') }}"
+            timeout: {seconds: "{{ [rise_started + rise_seconds - as_timestamp(now()), 0] | max }}"}
+          - variables:
+              light_abandoned: "{{ not wait.completed }}"
+          - delay:
+              seconds: "{{ [rise_started - as_timestamp(now()), 0] | max }}"
+          - repeat:
+              while: "{{ repeat.index <= rise_steps and not light_abandoned and not (woke_early and interrupt) }}"
+              sequence:
+                - delay:
+                    seconds: "{{ [rise_started + (repeat.index - 1) * rise_step_seconds - as_timestamp(now()), 0] | max
+                      }}"
+                - variables:
+                    light_abandoned: "{{ light_abandoned or not is_state(sunrise_light, 'on') }}"
+                - condition: template
+                  value_template: "{{ not light_abandoned and not (woke_early and interrupt) and as_timestamp(now()) < alarm_at }}"
+                - variables:
+                    step_time_left: "{{ rise_started + repeat.index * rise_step_seconds - as_timestamp(now()) }}"
+                - if: "{{ step_time_left > 0 }}"
+                  then:
                     - action: light.turn_on
                       target:
                         entity_id: "{{ sunrise_light }}"
@@ -244,80 +356,106 @@ sequence:
                           repeat.index / rise_steps) | round(2) }}"
                         color_temp_kelvin: "{{ (minimum_kelvin + (intermediate_kelvin - minimum_kelvin) * repeat.index /
                           rise_steps) | round(0) | int }}"
-                        transition: "{{ rise_step_seconds }}"
+                        transition: "{{ [step_time_left, rise_step_seconds] | min }}"
                       continue_on_error: true
-      - sequence:
-          - alias: Start music at zero and step toward intermediate volume
-            if:
-              - '{{ room_speaker != "" }}'
+      - alias: Clock-triggered Alarm Extras
+        sequence:
+          - delay: *until_alarm
+          - if: "{{ not (woke_early and suppress_extras) }}"
             then:
-              - action: media_player.volume_set
-                target:
-                  entity_id: "{{ room_speaker }}"
-                data:
-                  volume_level: "{{ (0) | round(6) }}"
+              - sequence: !input alarm_extras
                 continue_on_error: true
-              - alias: Replace white noise with configured wake-up music
-                sequence: !input music_actions
+      - alias: Hand the speaker to Wake Actions once both audio and wake detection finish
+        sequence:
+          - variables:
+              wake_qualified: false
+          - parallel:
+              - alias: Prep and Gentle Wake audio
+                if: "{{ room_speaker != '' }}"
+                then:
+                  - choose:
+                      - conditions:
+                          - "{{ reset_seconds == 0 }}"
+                        sequence:
+                          - action: media_player.volume_set
+                            target:
+                              entity_id: "{{ room_speaker }}"
+                            data:
+                              volume_level: "{{ (0) | round(6) }}"
+                            continue_on_error: true
+                    default:
+                      - repeat:
+                          count: 6
+                          sequence:
+                            - delay:
+                                seconds: "{{ [run_started + repeat.index * 10 - as_timestamp(now()), 0] | max }}"
+                            - action: media_player.volume_set
+                              target:
+                                entity_id: "{{ room_speaker }}"
+                              data:
+                                volume_level: "{{ (speaker_start + (0 - speaker_start) * repeat.index / 6) | round(6) }}"
+                              continue_on_error: true
+                  - condition: template
+                    value_template: "{{ not (woke_early and interrupt) and as_timestamp(now()) < alarm_at }}"
+                  - action: media_player.volume_set
+                    target:
+                      entity_id: "{{ room_speaker }}"
+                    data:
+                      volume_level: "{{ (0) | round(6) }}"
+                    continue_on_error: true
+                  - alias: Replace white noise with configured wake-up music
+                    sequence: !input music_actions
+                    continue_on_error: true
+                  - repeat:
+                      while: "{{ repeat.index <= rise_steps and not (woke_early and interrupt) }}"
+                      sequence:
+                        - delay:
+                            seconds: "{{ [rise_started + repeat.index * rise_step_seconds - as_timestamp(now()), 0] | max }}"
+                        - condition: template
+                          value_template: "{{ not (woke_early and interrupt) and as_timestamp(now()) < alarm_at - final_rise_seconds }}"
+                        - action: media_player.volume_set
+                          target:
+                            entity_id: "{{ room_speaker }}"
+                          data:
+                            volume_level: "{{ (intermediate_volume * repeat.index / rise_steps) | round(6) }}"
+                          continue_on_error: true
+                  - repeat:
+                      while: "{{ repeat.index <= rise_steps and not (woke_early and interrupt) }}"
+                      sequence:
+                        - delay:
+                            seconds: "{{ [alarm_at - final_rise_seconds + repeat.index * final_rise_seconds / rise_steps - as_timestamp(now()), 0] | max }}"
+                        - condition: template
+                          value_template: "{{ not (woke_early and interrupt) and as_timestamp(now()) < cleanup_at }}"
+                        - action: media_player.volume_set
+                          target: {entity_id: "{{ room_speaker }}"}
+                          data:
+                            volume_level: "{{ (intermediate_volume + (final_volume - intermediate_volume) * repeat.index / rise_steps) | round(6) }}"
+                          continue_on_error: true
+              - alias: Check for wake at alarm time, independently of speaker latency
+                if: "{{ sensor_entity != '' }}"
+                then:
+                  - delay: *until_alarm
+                  - if:
+                      - condition: not
+                        conditions:
+                          - condition: template
+                            value_template: *awake
+                    then:
+                      - wait_for_trigger:
+                          - trigger: template
+                            value_template: *awake
+                            for: {seconds: !input wake_hold}
+                        timeout: {seconds: "{{ [cleanup_at - as_timestamp(now()), 0] | max }}"}
+                      - variables:
+                          wake_qualified: "{{ wait.completed }}"
+                    else:
+                      - variables:
+                          wake_qualified: true
+          - if: "{{ wake_qualified and as_timestamp(now()) < cleanup_at }}"
+            then:
+              - sequence: !input wake_actions
                 continue_on_error: true
-              - repeat:
-                  count: "{{ rise_steps }}"
-                  sequence:
-                    - delay:
-                        seconds: "{{ [rise_started + repeat.index * rise_step_seconds - as_timestamp(now()), 0] | max }}"
-                    - action: media_player.volume_set
-                      target:
-                        entity_id: "{{ room_speaker }}"
-                      data:
-                        volume_level: "{{ (intermediate_volume * repeat.index / rise_steps) | round(6) }}"
-                      continue_on_error: true
-  - alias: Phase 3 - hold until the alarm target (45 seconds, 3 minutes or 8 minutes)
-    delay:
-      seconds: "{{ [alarm_at - as_timestamp(now()), 0] | max }}"
-  - alias: Phase 4 - one minute from intermediate to final volume
-    parallel:
-      - sequence:
-          - delay:
-              seconds: "{{ [alarm_at + 60 - as_timestamp(now()), 0] | max }}"
-      - sequence:
-          - alias: Final volume ramp
-            if:
-              - '{{ room_speaker != "" }}'
-            then:
-              - repeat:
-                  count: 6
-                  sequence:
-                    - delay:
-                        seconds: "{{ [alarm_at + repeat.index * 10 - as_timestamp(now()), 0] | max }}"
-                    - action: media_player.volume_set
-                      target:
-                        entity_id: "{{ room_speaker }}"
-                      data:
-                        volume_level: "{{ (intermediate_volume + (final_volume - intermediate_volume) * repeat.index / 6) |
-                          round(6) }}"
-                      continue_on_error: true
-  - alias: Phase 5 - two minutes from intermediate to final lighting
-    parallel:
-      - sequence:
-          - delay:
-              seconds: "{{ [alarm_at + 180 - as_timestamp(now()), 0] | max }}"
-      - sequence:
-          - alias: Final lighting ramp; audio stays at final volume
-            if:
-              - '{{ sunrise_light != "" }}'
-            then:
-              - repeat:
-                  count: 12
-                  sequence:
-                    - delay:
-                        seconds: "{{ [alarm_at + 60 + (repeat.index - 1) * 10 - as_timestamp(now()), 0] | max }}"
-                    - action: light.turn_on
-                      target:
-                        entity_id: "{{ sunrise_light }}"
-                      data:
-                        brightness_pct: "{{ (intermediate_brightness + (final_brightness - intermediate_brightness) *
-                          repeat.index / 12) | round(2) }}"
-                        color_temp_kelvin: "{{ (intermediate_kelvin + (final_kelvin - intermediate_kelvin) * repeat.index /
-                          12) | round(0) | int }}"
-                        transition: "{{ 10 }}"
-                      continue_on_error: true
+      - alias: Scheduled cleanup stays anchored to alarm time
+        sequence:
+          - delay: {seconds: "{{ [cleanup_at - as_timestamp(now()), 0] | max }}"}
+          - sequence: !input cleanup_actions
